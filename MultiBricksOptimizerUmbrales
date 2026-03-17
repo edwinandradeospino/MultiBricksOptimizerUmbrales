@@ -1,0 +1,696 @@
+// ═══════════════════════════════════════════════════════════════════
+// OPTIMIZADOR DE UMBRALES FN - MultiBricksOptimizerUmbrales
+// Paso 1 del pipeline de exportación:
+//   Analiza la distribución real de FN_Display para cada nivel
+//   (Terciario, Secundario, Primario) y genera un JSON con los
+//   umbrales óptimos basados en P75 (fuerte) y P25 negativo (divergente).
+//
+// Flujo de uso:
+//   1. Ejecutar este optimizador sobre el período deseado → genera JSON
+//   2. Leer los umbrales del JSON y configurarlos manualmente en
+//      MultiBricksDataExporterNeta v3.2 antes de exportar el CSV
+//
+// Versión: 1.1
+//   - FIX: Time[] no es accesible en State.Terminated — las fechas
+//     de inicio/fin se capturan en OnBarUpdate y se guardan en
+//     fechaInicioBacktest / fechaFinBacktest
+// ═══════════════════════════════════════════════════════════════════
+
+#region Using declarations
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.IO;
+using System.Linq;
+using System.Text;
+using NinjaTrader.Cbi;
+using NinjaTrader.Data;
+using NinjaTrader.NinjaScript;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Strategies
+{
+    public class MultiBricksOptimizerUmbrales : Strategy
+    {
+        #region Enumeraciones
+
+        public enum DireccionEscape { Alcista, Bajista }
+        public enum EstadoBloque    { Activo, Cerrado  }
+
+        #endregion
+
+        #region Clases internas
+
+        public class Vela
+        {
+            public bool   EsAlcista { get; set; }
+            public double FB        { get; set; }
+        }
+
+        public class Bloque
+        {
+            public int             ID           { get; set; }
+            public DateTime        TiempoInicio { get; set; }
+            public DateTime        TiempoFin    { get; set; }
+            public DireccionEscape Direccion    { get; set; }
+            public double          PrecioBase   { get; set; }
+            public EstadoBloque    Estado       { get; set; }
+            public double          FB           { get; set; }
+            public double          FN           { get; set; }
+            public double          FN_Display   { get; set; }
+            public List<Vela>      Velas        { get; set; }
+            public List<int>       IDsHijos     { get; set; }
+
+            public Bloque()
+            {
+                Velas    = new List<Vela>();
+                IDsHijos = new List<int>();
+                Estado   = EstadoBloque.Activo;
+            }
+        }
+
+        #endregion
+
+        #region Variables privadas
+
+        private Dictionary<int, Bloque> primarios   = new Dictionary<int, Bloque>();
+        private Dictionary<int, Bloque> secundarios = new Dictionary<int, Bloque>();
+        private Dictionary<int, Bloque> terciarios  = new Dictionary<int, Bloque>();
+
+        private int idPrimarioActivo   = -1;
+        private int idSecundarioActivo = -1;
+        private int idTerciarioActivo  = -1;
+        private int contadorGlobalIDs  =  0;
+
+        private double alturaPrimario,    alturaSecundario,    alturaTerciario;
+        private double escapePrimario,    escapeSecundario,    escapeTerciario;
+        private double precioBasePrimario, precioBaseSecundario, precioBaseTerciario;
+
+        // Acumuladores de FN_Display por nivel
+        private List<double> fnTerc = new List<double>();
+        private List<double> fnSec  = new List<double>();
+        private List<double> fnPrim = new List<double>();
+
+        // FIX v1.1: fechas capturadas en OnBarUpdate, no en Terminated
+        private DateTime fechaInicioBacktest = DateTime.MinValue;
+        private DateTime fechaFinBacktest    = DateTime.MinValue;
+
+        #endregion
+
+        #region Parámetros configurables
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Principal nTicks", Order = 1, GroupName = "1. Bloques")]
+        public int Principal_nTicks { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Principal Escape", Order = 2, GroupName = "1. Bloques")]
+        public int Principal_Escape { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Secundario nTicks", Order = 3, GroupName = "1. Bloques")]
+        public int Secundario_nTicks { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Secundario Escape", Order = 4, GroupName = "1. Bloques")]
+        public int Secundario_Escape { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Terciario nTicks", Order = 5, GroupName = "1. Bloques")]
+        public int Terciario_nTicks { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Terciario Escape", Order = 6, GroupName = "1. Bloques")]
+        public int Terciario_Escape { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Ruta salida JSON", Order = 1, GroupName = "2. Salida")]
+        public string RutaSalidaJson { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Debug Logging", Order = 2, GroupName = "2. Salida")]
+        public bool DebugLogging { get; set; }
+
+        #endregion
+
+        #region OnStateChange
+
+        protected override void OnStateChange()
+        {
+            if (State == State.SetDefaults)
+            {
+                Description  = "MultiBricksOptimizerUmbrales v1.1 — Paso 1 del pipeline";
+                Name         = "MultiBricksOptimizerUmbrales";
+                Calculate    = Calculate.OnBarClose;
+                IsOverlay    = true;
+
+                Principal_nTicks  = 360;
+                Principal_Escape  = 216;
+                Secundario_nTicks = 120;
+                Secundario_Escape = 72;
+                Terciario_nTicks  = 40;
+                Terciario_Escape  = 24;
+
+                RutaSalidaJson = "";
+                DebugLogging   = false;
+            }
+            else if (State == State.DataLoaded)
+            {
+                alturaPrimario    = Principal_nTicks  * Instrument.MasterInstrument.TickSize;
+                alturaSecundario  = Secundario_nTicks * Instrument.MasterInstrument.TickSize;
+                alturaTerciario   = Terciario_nTicks  * Instrument.MasterInstrument.TickSize;
+                escapePrimario    = Principal_Escape  * Instrument.MasterInstrument.TickSize;
+                escapeSecundario  = Secundario_Escape * Instrument.MasterInstrument.TickSize;
+                escapeTerciario   = Terciario_Escape  * Instrument.MasterInstrument.TickSize;
+
+                // Resetear acumuladores y fechas
+                fnTerc.Clear();
+                fnSec.Clear();
+                fnPrim.Clear();
+                fechaInicioBacktest = DateTime.MinValue;
+                fechaFinBacktest    = DateTime.MinValue;
+
+                Print("════════════════════════════════════════════════════════");
+                Print("🔬 OPTIMIZADOR DE UMBRALES FN v1.1");
+                Print("════════════════════════════════════════════════════════");
+                Print($"   Principal:  {Principal_nTicks}/{Principal_Escape}");
+                Print($"   Secundario: {Secundario_nTicks}/{Secundario_Escape}");
+                Print($"   Terciario:  {Terciario_nTicks}/{Terciario_Escape}");
+                Print("   Recopilando FN_Display por nivel...");
+                Print("════════════════════════════════════════════════════════");
+            }
+            else if (State == State.Terminated)
+            {
+                GenerarJSON();
+            }
+        }
+
+        #endregion
+
+        #region OnBarUpdate
+
+        protected override void OnBarUpdate()
+        {
+            if (CurrentBar < 2) return;
+
+            // FIX v1.1: capturar fechas aquí, donde Time[] es accesible
+            if (fechaInicioBacktest == DateTime.MinValue)
+                fechaInicioBacktest = Time[0];
+            fechaFinBacktest = Time[0];
+
+            if (idPrimarioActivo == -1)
+                InicializarBloques(Close[0], Time[0]);
+
+            ProcesarBarra(High[0], Low[0], Close[0], Open[0], Time[0]);
+        }
+
+        #endregion
+
+        #region Inicialización de bloques
+
+        private void InicializarBloques(double precio, DateTime tiempo)
+        {
+            idPrimarioActivo    = ++contadorGlobalIDs;
+            precioBasePrimario  = precio;
+            primarios[idPrimarioActivo] = new Bloque
+            {
+                ID = idPrimarioActivo, TiempoInicio = tiempo,
+                Direccion = DireccionEscape.Alcista, PrecioBase = precioBasePrimario
+            };
+
+            idSecundarioActivo   = ++contadorGlobalIDs;
+            precioBaseSecundario = precio;
+            secundarios[idSecundarioActivo] = new Bloque
+            {
+                ID = idSecundarioActivo, TiempoInicio = tiempo,
+                Direccion = DireccionEscape.Alcista, PrecioBase = precioBaseSecundario
+            };
+
+            idTerciarioActivo   = ++contadorGlobalIDs;
+            precioBaseTerciario = precio;
+            terciarios[idTerciarioActivo] = new Bloque
+            {
+                ID = idTerciarioActivo, TiempoInicio = tiempo,
+                Direccion = DireccionEscape.Alcista, PrecioBase = precioBaseTerciario
+            };
+
+            if (DebugLogging)
+                Print($"✅ Bloques inicializados — Prim:{idPrimarioActivo} Sec:{idSecundarioActivo} Terc:{idTerciarioActivo}");
+        }
+
+        #endregion
+
+        #region Procesamiento de barras y escapes
+
+        private void ProcesarBarra(double high, double low, double close, double open, DateTime tiempo)
+        {
+            var terc = terciarios[idTerciarioActivo];
+            bool esAlcista = close >= open;
+            terc.Velas.Add(new Vela
+            {
+                EsAlcista = esAlcista,
+                FB = esAlcista
+                    ?  (high - low) / Instrument.MasterInstrument.TickSize
+                    : -(high - low) / Instrument.MasterInstrument.TickSize
+            });
+
+            double supTerc = precioBaseTerciario  + alturaTerciario  / 2;
+            double infTerc = precioBaseTerciario  - alturaTerciario  / 2;
+            double supSec  = precioBaseSecundario + alturaSecundario / 2;
+            double infSec  = precioBaseSecundario - alturaSecundario / 2;
+            double supPrim = precioBasePrimario   + alturaPrimario   / 2;
+            double infPrim = precioBasePrimario   - alturaPrimario   / 2;
+
+            if      (high > supPrim + escapePrimario)    ProcesarEscapePrimario  (DireccionEscape.Alcista, tiempo);
+            else if (low  < infPrim - escapePrimario)    ProcesarEscapePrimario  (DireccionEscape.Bajista, tiempo);
+            else if (high > supSec  + escapeSecundario)  ProcesarEscapeSecundario(DireccionEscape.Alcista, tiempo);
+            else if (low  < infSec  - escapeSecundario)  ProcesarEscapeSecundario(DireccionEscape.Bajista, tiempo);
+            else if (high > supTerc + escapeTerciario)   ProcesarEscapeTerciario (DireccionEscape.Alcista, tiempo);
+            else if (low  < infTerc - escapeTerciario)   ProcesarEscapeTerciario (DireccionEscape.Bajista, tiempo);
+        }
+
+        private void ProcesarEscapeTerciario(DireccionEscape dir, DateTime tiempo)
+        {
+            CerrarTerciario(tiempo);
+            RecalcularSecundario();
+            CrearNuevoTerciario(dir, tiempo);
+        }
+
+        private void ProcesarEscapeSecundario(DireccionEscape dir, DateTime tiempo)
+        {
+            CerrarTerciario(tiempo);
+            CerrarSecundario(tiempo);
+            RecalcularPrimario();
+            CrearNuevoSecundario(dir, tiempo);
+            CrearNuevoTerciario(dir, tiempo);
+        }
+
+        private void ProcesarEscapePrimario(DireccionEscape dir, DateTime tiempo)
+        {
+            CerrarTerciario(tiempo);
+            CerrarSecundario(tiempo);
+            CerrarPrimario(tiempo);
+            CrearNuevoPrimario(dir, tiempo);
+            CrearNuevoSecundario(dir, tiempo);
+            CrearNuevoTerciario(dir, tiempo);
+        }
+
+        #endregion
+
+        #region Cierre de bloques
+
+        private void CerrarTerciario(DateTime tiempo)
+        {
+            var t = terciarios[idTerciarioActivo];
+            t.TiempoFin = tiempo;
+            t.Estado    = EstadoBloque.Cerrado;
+            t.FB        = t.Velas.Sum(v => v.FB);
+
+            var alc = t.Velas.Where(v =>  v.EsAlcista).ToList();
+            var baj = t.Velas.Where(v => !v.EsAlcista).ToList();
+            t.FN         = CalcularFN(alc.Count, alc.Sum(v => v.FB), baj.Count, baj.Sum(v => v.FB));
+            t.FN_Display = Math.Round(t.FN * 10, 2);
+
+            fnTerc.Add(t.FN_Display);
+            secundarios[idSecundarioActivo].IDsHijos.Add(t.ID);
+
+            if (DebugLogging)
+                Print($"🔒 Terc {t.ID} | FN_D:{t.FN_Display:F2}");
+        }
+
+        private void CerrarSecundario(DateTime tiempo)
+        {
+            var s = secundarios[idSecundarioActivo];
+            s.TiempoFin = tiempo;
+            s.Estado    = EstadoBloque.Cerrado;
+            primarios[idPrimarioActivo].IDsHijos.Add(s.ID);
+        }
+
+        private void CerrarPrimario(DateTime tiempo)
+        {
+            var p = primarios[idPrimarioActivo];
+            p.TiempoFin = tiempo;
+            p.Estado    = EstadoBloque.Cerrado;
+        }
+
+        #endregion
+
+        #region Creación de bloques
+
+        private void CrearNuevoTerciario(DireccionEscape dir, DateTime tiempo)
+        {
+            precioBaseTerciario += (dir == DireccionEscape.Alcista) ? alturaTerciario : -alturaTerciario;
+            idTerciarioActivo    = ++contadorGlobalIDs;
+            terciarios[idTerciarioActivo] = new Bloque
+            {
+                ID = idTerciarioActivo, TiempoInicio = tiempo,
+                Direccion = dir, PrecioBase = precioBaseTerciario
+            };
+        }
+
+        private void CrearNuevoSecundario(DireccionEscape dir, DateTime tiempo)
+        {
+            precioBaseSecundario += (dir == DireccionEscape.Alcista) ? alturaSecundario : -alturaSecundario;
+            idSecundarioActivo    = ++contadorGlobalIDs;
+            secundarios[idSecundarioActivo] = new Bloque
+            {
+                ID = idSecundarioActivo, TiempoInicio = tiempo,
+                Direccion = dir, PrecioBase = precioBaseSecundario
+            };
+        }
+
+        private void CrearNuevoPrimario(DireccionEscape dir, DateTime tiempo)
+        {
+            precioBasePrimario += (dir == DireccionEscape.Alcista) ? alturaPrimario : -alturaPrimario;
+            idPrimarioActivo    = ++contadorGlobalIDs;
+            primarios[idPrimarioActivo] = new Bloque
+            {
+                ID = idPrimarioActivo, TiempoInicio = tiempo,
+                Direccion = dir, PrecioBase = precioBasePrimario
+            };
+        }
+
+        #endregion
+
+        #region Recálculo de bloques
+
+        private void RecalcularSecundario()
+        {
+            var sec   = secundarios[idSecundarioActivo];
+            var hijos = sec.IDsHijos.Select(id => terciarios[id]).ToList();
+            if (hijos.Count == 0) return;
+
+            var alc = hijos.Where(t => t.Direccion == DireccionEscape.Alcista).ToList();
+            var baj = hijos.Where(t => t.Direccion == DireccionEscape.Bajista).ToList();
+
+            sec.FB         = alc.Sum(t => t.FB) + baj.Sum(t => t.FB);
+            sec.FN         = CalcularFN(alc.Count, alc.Sum(t => t.FB), baj.Count, baj.Sum(t => t.FB));
+            sec.FN_Display = Math.Round(sec.FN * 10, 2);
+
+            fnSec.Add(sec.FN_Display);
+
+            if (DebugLogging)
+                Print($"🔄 Sec {sec.ID} | FN_D:{sec.FN_Display:F2}");
+        }
+
+        private void RecalcularPrimario()
+        {
+            var prim  = primarios[idPrimarioActivo];
+            var hijos = prim.IDsHijos
+                .Select(id => secundarios[id])
+                .Where(s => s.Estado == EstadoBloque.Cerrado)
+                .ToList();
+            if (hijos.Count == 0) return;
+
+            var alc = hijos.Where(s => s.Direccion == DireccionEscape.Alcista).ToList();
+            var baj = hijos.Where(s => s.Direccion == DireccionEscape.Bajista).ToList();
+
+            prim.FB         = alc.Sum(s => s.FB) + baj.Sum(s => s.FB);
+            prim.FN         = CalcularFN(alc.Count, alc.Sum(s => s.FB), baj.Count, baj.Sum(s => s.FB));
+            prim.FN_Display = Math.Round(prim.FN * 10, 2);
+
+            fnPrim.Add(prim.FN_Display);
+
+            if (DebugLogging)
+                Print($"🔄 Prim {prim.ID} | FN_D:{prim.FN_Display:F2}");
+        }
+
+        #endregion
+
+        #region Cálculos
+
+        private double CalcularFN(int cantAlc, double sumAlc, int cantBaj, double sumBaj)
+        {
+            double compAlc = cantAlc > 0 ? sumAlc / cantAlc : 0;
+            double compBaj = cantBaj > 0 ? sumBaj / cantBaj : 0;
+            return compAlc + compBaj;
+        }
+
+        // Percentil sobre toda la lista
+        private double Percentil(List<double> datos, double p)
+        {
+            if (datos.Count == 0) return 0;
+            var sorted = datos.OrderBy(x => x).ToList();
+            double idx = p / 100.0 * (sorted.Count - 1);
+            int lo     = (int)Math.Floor(idx);
+            int hi     = (int)Math.Ceiling(idx);
+            if (lo == hi) return sorted[lo];
+            return sorted[lo] + (idx - lo) * (sorted[hi] - sorted[lo]);
+        }
+
+        // Percentil sobre solo negativos o solo positivos
+        private double Percentil(List<double> datos, double p, bool soloNegativos)
+        {
+            var filtrado = soloNegativos
+                ? datos.Where(x => x < 0).ToList()
+                : datos.Where(x => x > 0).ToList();
+            return Percentil(filtrado, p);
+        }
+
+        #endregion
+
+        #region Generación del JSON
+
+        private void GenerarJSON()
+        {
+            try
+            {
+                // Validar que haya datos suficientes
+                if (fnTerc.Count == 0 || fnSec.Count == 0 || fnPrim.Count == 0)
+                {
+                    Print("❌ No hay suficientes datos para calcular umbrales.");
+                    Print($"   Terc:{fnTerc.Count} Sec:{fnSec.Count} Prim:{fnPrim.Count}");
+                    return;
+                }
+
+                // Validar fechas capturadas
+                if (fechaInicioBacktest == DateTime.MinValue || fechaFinBacktest == DateTime.MinValue)
+                {
+                    Print("❌ No se pudieron capturar las fechas del backtest.");
+                    return;
+                }
+
+                // ── Umbrales recomendados (P75 positivo / P25 negativo) ───────────
+                double umbFuerteTerc  = Math.Round(Percentil(fnTerc, 75), 1);
+                double umbFuerteSec   = Math.Round(Percentil(fnSec,  75), 1);
+                double umbFuertePrim  = Math.Round(Percentil(fnPrim, 75), 1);
+
+                double umbDivTerc     = Math.Round(Percentil(fnTerc, 25, soloNegativos: true), 1);
+                double umbDivSec      = Math.Round(Percentil(fnSec,  25, soloNegativos: true), 1);
+                double umbDivPrim     = Math.Round(Percentil(fnPrim, 25, soloNegativos: true), 1);
+
+                // ── Distribución completa — positivos ─────────────────────────────
+                double tP10 = Math.Round(Percentil(fnTerc, 10), 1);
+                double tP25 = Math.Round(Percentil(fnTerc, 25), 1);
+                double tP50 = Math.Round(Percentil(fnTerc, 50), 1);
+                double tP75 = umbFuerteTerc;
+                double tP90 = Math.Round(Percentil(fnTerc, 90), 1);
+
+                double sP10 = Math.Round(Percentil(fnSec, 10), 1);
+                double sP25 = Math.Round(Percentil(fnSec, 25), 1);
+                double sP50 = Math.Round(Percentil(fnSec, 50), 1);
+                double sP75 = umbFuerteSec;
+                double sP90 = Math.Round(Percentil(fnSec, 90), 1);
+
+                double pP10 = Math.Round(Percentil(fnPrim, 10), 1);
+                double pP25 = Math.Round(Percentil(fnPrim, 25), 1);
+                double pP50 = Math.Round(Percentil(fnPrim, 50), 1);
+                double pP75 = umbFuertePrim;
+                double pP90 = Math.Round(Percentil(fnPrim, 90), 1);
+
+                // ── Distribución completa — negativos ─────────────────────────────
+                double tNP10 = Math.Round(Percentil(fnTerc, 10, true), 1);
+                double tNP25 = umbDivTerc;
+                double tNP50 = Math.Round(Percentil(fnTerc, 50, true), 1);
+                double tNP75 = Math.Round(Percentil(fnTerc, 75, true), 1);
+                double tNP90 = Math.Round(Percentil(fnTerc, 90, true), 1);
+
+                double sNP10 = Math.Round(Percentil(fnSec, 10, true), 1);
+                double sNP25 = umbDivSec;
+                double sNP50 = Math.Round(Percentil(fnSec, 50, true), 1);
+                double sNP75 = Math.Round(Percentil(fnSec, 75, true), 1);
+                double sNP90 = Math.Round(Percentil(fnSec, 90, true), 1);
+
+                double pNP10 = Math.Round(Percentil(fnPrim, 10, true), 1);
+                double pNP25 = umbDivPrim;
+                double pNP50 = Math.Round(Percentil(fnPrim, 50, true), 1);
+                double pNP75 = Math.Round(Percentil(fnPrim, 75, true), 1);
+                double pNP90 = Math.Round(Percentil(fnPrim, 90, true), 1);
+
+                // Conteos y extremos
+                int    tNegCount = fnTerc.Count(x => x < 0);
+                int    sNegCount = fnSec.Count(x  => x < 0);
+                int    pNegCount = fnPrim.Count(x => x < 0);
+                double tMin = Math.Round(fnTerc.Min(), 1);  double tMax = Math.Round(fnTerc.Max(), 1);
+                double sMin = Math.Round(fnSec.Min(),  1);  double sMax = Math.Round(fnSec.Max(),  1);
+                double pMin = Math.Round(fnPrim.Min(), 1);  double pMax = Math.Round(fnPrim.Max(), 1);
+
+                // ── Construir JSON ────────────────────────────────────────────────
+                var sb = new StringBuilder();
+                sb.AppendLine("{");
+                sb.AppendLine($"  \"generado\": \"{DateTime.Now:yyyy-MM-dd HH:mm:ss}\",");
+                sb.AppendLine($"  \"instrumento\": \"{Instrument.FullName}\",");
+                sb.AppendLine($"  \"periodo_inicio\": \"{fechaInicioBacktest:yyyy-MM-dd}\",");
+                sb.AppendLine($"  \"periodo_fin\": \"{fechaFinBacktest:yyyy-MM-dd}\",");
+                sb.AppendLine($"  \"parametros_bloques\": {{");
+                sb.AppendLine($"    \"principal_nTicks\": {Principal_nTicks},");
+                sb.AppendLine($"    \"principal_escape\": {Principal_Escape},");
+                sb.AppendLine($"    \"secundario_nTicks\": {Secundario_nTicks},");
+                sb.AppendLine($"    \"secundario_escape\": {Secundario_Escape},");
+                sb.AppendLine($"    \"terciario_nTicks\": {Terciario_nTicks},");
+                sb.AppendLine($"    \"terciario_escape\": {Terciario_Escape}");
+                sb.AppendLine($"  }},");
+
+                // Umbrales recomendados
+                sb.AppendLine($"  \"umbrales_recomendados\": {{");
+                sb.AppendLine($"    \"INSTRUCCIONES\": \"Copiar estos valores en MultiBricksDataExporterNeta v3.2 antes de exportar\",");
+                sb.AppendLine($"    \"terciario\": {{");
+                sb.AppendLine($"      \"umbral_fuerte\": {umbFuerteTerc},");
+                sb.AppendLine($"      \"umbral_divergente\": {umbDivTerc}");
+                sb.AppendLine($"    }},");
+                sb.AppendLine($"    \"secundario\": {{");
+                sb.AppendLine($"      \"umbral_fuerte\": {umbFuerteSec},");
+                sb.AppendLine($"      \"umbral_divergente\": {umbDivSec}");
+                sb.AppendLine($"    }},");
+                sb.AppendLine($"    \"primario\": {{");
+                sb.AppendLine($"      \"umbral_fuerte\": {umbFuertePrim},");
+                sb.AppendLine($"      \"umbral_divergente\": {umbDivPrim}");
+                sb.AppendLine($"    }}");
+                sb.AppendLine($"  }},");
+
+                // Distribución completa
+                sb.AppendLine($"  \"distribucion\": {{");
+
+                // Terciario
+                sb.AppendLine($"    \"terciario\": {{");
+                sb.AppendLine($"      \"total_registros\": {fnTerc.Count},");
+                sb.AppendLine($"      \"positivos\": {{");
+                sb.AppendLine($"        \"count\": {fnTerc.Count - tNegCount},");
+                sb.AppendLine($"        \"min\": 0,");
+                sb.AppendLine($"        \"P10\": {tP10},");
+                sb.AppendLine($"        \"P25\": {tP25},");
+                sb.AppendLine($"        \"P50\": {tP50},");
+                sb.AppendLine($"        \"P75\": {tP75},");
+                sb.AppendLine($"        \"P90\": {tP90},");
+                sb.AppendLine($"        \"max\": {tMax}");
+                sb.AppendLine($"      }},");
+                sb.AppendLine($"      \"negativos\": {{");
+                sb.AppendLine($"        \"count\": {tNegCount},");
+                sb.AppendLine($"        \"min\": {tMin},");
+                sb.AppendLine($"        \"P10\": {tNP10},");
+                sb.AppendLine($"        \"P25\": {tNP25},");
+                sb.AppendLine($"        \"P50\": {tNP50},");
+                sb.AppendLine($"        \"P75\": {tNP75},");
+                sb.AppendLine($"        \"P90\": {tNP90},");
+                sb.AppendLine($"        \"max\": 0");
+                sb.AppendLine($"      }}");
+                sb.AppendLine($"    }},");
+
+                // Secundario
+                sb.AppendLine($"    \"secundario\": {{");
+                sb.AppendLine($"      \"total_registros\": {fnSec.Count},");
+                sb.AppendLine($"      \"positivos\": {{");
+                sb.AppendLine($"        \"count\": {fnSec.Count - sNegCount},");
+                sb.AppendLine($"        \"min\": 0,");
+                sb.AppendLine($"        \"P10\": {sP10},");
+                sb.AppendLine($"        \"P25\": {sP25},");
+                sb.AppendLine($"        \"P50\": {sP50},");
+                sb.AppendLine($"        \"P75\": {sP75},");
+                sb.AppendLine($"        \"P90\": {sP90},");
+                sb.AppendLine($"        \"max\": {sMax}");
+                sb.AppendLine($"      }},");
+                sb.AppendLine($"      \"negativos\": {{");
+                sb.AppendLine($"        \"count\": {sNegCount},");
+                sb.AppendLine($"        \"min\": {sMin},");
+                sb.AppendLine($"        \"P10\": {sNP10},");
+                sb.AppendLine($"        \"P25\": {sNP25},");
+                sb.AppendLine($"        \"P50\": {sNP50},");
+                sb.AppendLine($"        \"P75\": {sNP75},");
+                sb.AppendLine($"        \"P90\": {sNP90},");
+                sb.AppendLine($"        \"max\": 0");
+                sb.AppendLine($"      }}");
+                sb.AppendLine($"    }},");
+
+                // Primario
+                sb.AppendLine($"    \"primario\": {{");
+                sb.AppendLine($"      \"total_registros\": {fnPrim.Count},");
+                sb.AppendLine($"      \"positivos\": {{");
+                sb.AppendLine($"        \"count\": {fnPrim.Count - pNegCount},");
+                sb.AppendLine($"        \"min\": 0,");
+                sb.AppendLine($"        \"P10\": {pP10},");
+                sb.AppendLine($"        \"P25\": {pP25},");
+                sb.AppendLine($"        \"P50\": {pP50},");
+                sb.AppendLine($"        \"P75\": {pP75},");
+                sb.AppendLine($"        \"P90\": {pP90},");
+                sb.AppendLine($"        \"max\": {pMax}");
+                sb.AppendLine($"      }},");
+                sb.AppendLine($"      \"negativos\": {{");
+                sb.AppendLine($"        \"count\": {pNegCount},");
+                sb.AppendLine($"        \"min\": {pMin},");
+                sb.AppendLine($"        \"P10\": {pNP10},");
+                sb.AppendLine($"        \"P25\": {pNP25},");
+                sb.AppendLine($"        \"P50\": {pNP50},");
+                sb.AppendLine($"        \"P75\": {pNP75},");
+                sb.AppendLine($"        \"P90\": {pNP90},");
+                sb.AppendLine($"        \"max\": 0");
+                sb.AppendLine($"      }}");
+                sb.AppendLine($"    }}");
+                sb.AppendLine($"  }}");
+                sb.AppendLine("}");
+
+                // ── Escribir archivo ──────────────────────────────────────────────
+                string rutaBase = string.IsNullOrEmpty(RutaSalidaJson)
+                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                                   "NinjaTrader 8", "exports")
+                    : RutaSalidaJson;
+
+                // Crear directorio si no existe
+                if (!Directory.Exists(rutaBase))
+                {
+                    Directory.CreateDirectory(rutaBase);
+                    Print($"📁 Directorio creado: {rutaBase}");
+                }
+
+                string timestamp    = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+                string nombreJson   = $"UmbralesOptimos_{Instrument.FullName.Replace(" ", "_")}_{timestamp}.json";
+                string rutaCompleta = Path.Combine(rutaBase, nombreJson);
+
+                File.WriteAllText(rutaCompleta, sb.ToString(), Encoding.UTF8);
+
+                // ── Resumen en log ────────────────────────────────────────────────
+                Print("");
+                Print("════════════════════════════════════════════════════════");
+                Print("✅ JSON GENERADO — UMBRALES ÓPTIMOS");
+                Print("════════════════════════════════════════════════════════");
+                Print($"   📁 {rutaCompleta}");
+                Print($"   Período: {fechaInicioBacktest:yyyy-MM-dd} → {fechaFinBacktest:yyyy-MM-dd}");
+                Print("");
+                Print("   COPIAR EN MultiBricksDataExporterNeta v3.2:");
+                Print($"   UmbralFuerteTerciario      = {umbFuerteTerc}");
+                Print($"   UmbralFuerteSecundario     = {umbFuerteSec}");
+                Print($"   UmbralFuertePrimario       = {umbFuertePrim}");
+                Print($"   UmbralDivergenteTerciario  = {umbDivTerc}");
+                Print($"   UmbralDivergenteSecundario = {umbDivSec}");
+                Print($"   UmbralDivergentePrimario   = {umbDivPrim}");
+                Print("");
+                Print("   REGISTROS ANALIZADOS:");
+                Print($"   Terciario:  {fnTerc.Count} | Secundario: {fnSec.Count} | Primario: {fnPrim.Count}");
+                Print("════════════════════════════════════════════════════════");
+            }
+            catch (Exception ex)
+            {
+                Print($"❌ Error generando JSON: {ex.Message}");
+                Print($"   Stack: {ex.StackTrace}");
+            }
+        }
+
+        #endregion
+    }
+}
